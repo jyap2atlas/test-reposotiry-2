@@ -1,0 +1,1322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>A Peaceful Field</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #cbe7f2;
+    font-family: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  canvas {
+    position: fixed;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+    touch-action: none;
+  }
+
+  .ui {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    padding: max(16px, env(safe-area-inset-top)) 16px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    color: #38452f;
+  }
+
+  .row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .pill {
+    pointer-events: auto;
+    background: rgba(255, 255, 255, 0.62);
+    backdrop-filter: blur(10px) saturate(1.2);
+    -webkit-backdrop-filter: blur(10px) saturate(1.2);
+    border: 1px solid rgba(255, 255, 255, 0.7);
+    border-radius: 999px;
+    padding: 9px 16px;
+    font-size: 14px;
+    line-height: 1;
+    letter-spacing: 0.01em;
+    box-shadow: 0 6px 18px rgba(60, 90, 55, 0.14);
+    user-select: none;
+  }
+
+  button.pill {
+    font: inherit;
+    font-size: 14px;
+    color: inherit;
+    cursor: pointer;
+    transition: transform 0.15s ease, background 0.2s ease;
+  }
+
+  button.pill:hover { background: rgba(255, 255, 255, 0.82); }
+  button.pill:active { transform: scale(0.96); }
+
+  .hint {
+    align-self: center;
+    margin-bottom: 6px;
+    background: rgba(255, 255, 255, 0.5);
+    transition: opacity 0.8s ease;
+  }
+
+  .hint.faded { opacity: 0; }
+
+  .mood { opacity: 0.62; }
+</style>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div class="ui">
+    <div class="row">
+      <div class="pill" id="fed">Carrots fed: 0 <span class="mood">&middot; curious</span></div>
+      <button class="pill" id="sound" aria-pressed="false">Sound off</button>
+    </div>
+    <div class="pill hint" id="hint">Click anywhere on the field to drop a carrot</div>
+  </div>
+
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d');
+  const fedEl = document.getElementById('fed');
+  const hintEl = document.getElementById('hint');
+  const soundBtn = document.getElementById('sound');
+
+  // ---------------------------------------------------------------- helpers
+
+  const TAU = Math.PI * 2;
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const chance = (p) => Math.random() < p;
+
+  // Small deterministic RNG so the field regrows identically after a resize.
+  function mulberry32(seed) {
+    return function () {
+      seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ------------------------------------------------------------ scene state
+
+  let W = 0, H = 0, U = 1, horizon = 0;
+  let props = [];        // grass blades and flowers, sorted back-to-front
+  let clouds = [], trees = [], pollen = [];
+  let groundTex = null;  // pre-painted soft colour variation for the field
+  const carrots = [], particles = [], butterflies = [];
+  let fed = 0, hintFaded = false;
+
+  const GRAVITY = 2400;  // px/s^2 in "hop height" space, scaled by U at use
+
+  const rabbit = {
+    x: 0, py: 0, z: 0,          // z is height above the ground, in px
+    vx: 0, vpy: 0, vz: 0,
+    face: 1, airborne: false, landPause: 0, squash: 0,
+    state: 'idle', stateT: 0, wait: 1.4,
+    target: null, carrot: null,
+    biteT: 0, bites: 0,
+    blinkT: 3, blink: 0,
+    earTwitch: 0, earTwitchT: 3,
+    binkies: 0
+  };
+
+  // "Depth" of a point in the field: 0 at the horizon, 1 at the bottom edge.
+  const depthAt = (py) => clamp((py - horizon) / Math.max(1, H - horizon), 0, 1);
+  // Everything in the field is scaled by its depth to fake perspective.
+  const scaleAt = (py) => (0.38 + 1.0 * depthAt(py)) * U;
+  const fieldTop = () => horizon + (H - horizon) * 0.13;
+  const fieldBottom = () => H - (H - horizon) * 0.02;
+
+  // ------------------------------------------------------------ scene build
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Measure the element itself rather than the window, so the drawing always
+    // matches whatever box CSS actually gave us.
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.round(rect.width || window.innerWidth));
+    const h = Math.max(360, Math.round(rect.height || window.innerHeight));
+    // Regrowing the field is expensive, so bail out unless it really changed.
+    if (w === W && h === H) return;
+
+    W = w;
+    H = h;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    U = clamp(H / 760, 0.6, 1.7);
+    horizon = Math.round(H * 0.42);
+
+    buildScene();
+
+    rabbit.x = clamp(rabbit.x || W * 0.5, 40, W - 40);
+    rabbit.py = clamp(rabbit.py || H * 0.8, fieldTop(), fieldBottom());
+    for (const c of carrots) {
+      c.x = clamp(c.x, 20, W - 20);
+      c.py = clamp(c.py, fieldTop(), fieldBottom());
+    }
+    for (const b of butterflies) {
+      b.x = clamp(b.x, 40, W - 40);
+      b.py = clamp(b.py, fieldTop(), fieldBottom());
+    }
+  }
+
+  function buildScene() {
+    const rng = mulberry32(90210);
+    const fieldH = H - horizon;
+
+    // --- soft colour patches, so the ground isn't a flat wash -------------
+    // Painted once into an offscreen canvas: they never move, and soft-edged
+    // radial blobs are far too expensive to redraw every frame.
+    groundTex = document.createElement('canvas');
+    groundTex.width = Math.max(1, Math.round(W));
+    groundTex.height = Math.max(1, Math.round(fieldH + 12));
+    const gx = groundTex.getContext('2d');
+    const patchCount = clamp(Math.round((W * fieldH) / 22000), 12, 46);
+    for (let i = 0; i < patchCount; i++) {
+      const d = rng();
+      const x = rng() * W;
+      const y = 12 + fieldH * 0.04 + d * fieldH * 0.96;
+      const rx = (70 + rng() * 200) * (0.45 + d);
+      const ry = (16 + rng() * 36) * (0.45 + d);
+      const light = rng() < 0.5;
+      const a = light ? 0.05 + rng() * 0.07 : 0.04 + rng() * 0.06;
+
+      gx.save();
+      gx.translate(x, y);
+      gx.scale(1, ry / rx);
+      const grad = gx.createRadialGradient(0, 0, rx * 0.15, 0, 0, rx);
+      grad.addColorStop(0, light ? `rgba(186, 216, 146, ${a})` : `rgba(58, 112, 60, ${a})`);
+      grad.addColorStop(1, light ? 'rgba(186, 216, 146, 0)' : 'rgba(58, 112, 60, 0)');
+      gx.fillStyle = grad;
+      gx.beginPath();
+      gx.arc(0, 0, rx, 0, TAU);
+      gx.fill();
+      gx.restore();
+    }
+
+    // --- grass and flowers ------------------------------------------------
+    props = [];
+    const bladeCount = clamp(Math.round((W * H) / 950), 320, 1500);
+    for (let i = 0; i < bladeCount; i++) {
+      // Bias placement toward the foreground so the near grass feels dense.
+      const d = Math.pow(rng(), 0.7);
+      const py = horizon + fieldH * 0.05 + d * fieldH * 0.97;
+      props.push({
+        type: 'blade',
+        x: rng() * (W + 120) - 60,
+        py,
+        len: 17 + rng() * 30,
+        w: 1.6 + rng() * 1.8,
+        lean: (rng() - 0.5) * 0.7,
+        flex: 0.5 + rng() * 0.9,
+        phase: rng() * TAU,
+        col: `hsl(${92 + rng() * 26}, ${34 + d * 16}%, ${58 - d * 17 + rng() * 6}%)`
+      });
+    }
+
+    const petalCols = ['#fdfbf4', '#ffe9a8', '#f7c8d8', '#e6d9f5', '#fff3d1'];
+    const flowerCount = clamp(Math.round(bladeCount * 0.09), 18, 70);
+    for (let i = 0; i < flowerCount; i++) {
+      const d = Math.pow(rng(), 0.7);
+      const py = horizon + fieldH * 0.12 + d * fieldH * 0.9;
+      props.push({
+        type: 'flower',
+        x: rng() * W,
+        py,
+        len: 18 + rng() * 16,
+        r: 3.4 + rng() * 2.2,
+        rot: rng() * TAU,
+        phase: rng() * TAU,
+        col: petalCols[(rng() * petalCols.length) | 0],
+        center: '#f6c45c',
+        stem: `hsl(${100 + rng() * 14}, 40%, ${44 - d * 8}%)`
+      });
+    }
+    props.sort((a, b) => a.py - b.py);
+
+    // --- clouds -----------------------------------------------------------
+    clouds = [];
+    const cloudCount = Math.max(4, Math.round(W / 320));
+    for (let i = 0; i < cloudCount; i++) {
+      const puffs = [];
+      const n = 4 + ((rng() * 3) | 0);
+      for (let j = 0; j < n; j++) {
+        puffs.push({
+          dx: (j - (n - 1) / 2) * (26 + rng() * 10),
+          dy: (rng() - 0.5) * 16,
+          r: 22 + rng() * 20
+        });
+      }
+      clouds.push({
+        x: rng() * (W + 400) - 200,
+        y: horizon * (0.12 + rng() * 0.6),
+        s: (0.55 + rng() * 0.75) * U,
+        speed: (3 + rng() * 7) * U,
+        alpha: 0.55 + rng() * 0.35,
+        puffs
+      });
+    }
+
+    // --- distant trees along the hill line --------------------------------
+    trees = [];
+    const treeCount = Math.max(3, Math.round(W / 260));
+    for (let i = 0; i < treeCount; i++) {
+      trees.push({
+        x: rng() * W,
+        y: horizon - (2 + rng() * 14) * U,
+        s: (0.6 + rng() * 0.7) * U,
+        tone: 62 + rng() * 14
+      });
+    }
+
+    // --- floating pollen (drawn in screen space, over everything) ----------
+    pollen = [];
+    const pollenCount = clamp(Math.round(W / 16), 30, 90);
+    for (let i = 0; i < pollenCount; i++) {
+      pollen.push({
+        x: rng() * W,
+        y: rng() * H,
+        r: 0.9 + rng() * 1.8,
+        drift: 6 + rng() * 14,
+        rise: 4 + rng() * 12,
+        phase: rng() * TAU,
+        alpha: 0.14 + rng() * 0.3
+      });
+    }
+
+    // --- butterflies ------------------------------------------------------
+    if (butterflies.length === 0) {
+      const wingCols = ['#f6d36a', '#f2a9c4', '#cfe3f7'];
+      for (let i = 0; i < 3; i++) {
+        butterflies.push({
+          x: rand(80, W - 80),
+          py: rand(fieldTop(), fieldBottom()),
+          z: rand(40, 140) * U,
+          tx: rand(80, W - 80),
+          tpy: rand(fieldTop(), fieldBottom()),
+          tz: rand(40, 150) * U,
+          phase: rand(0, TAU),
+          face: 1,
+          col: wingCols[i % wingCols.length],
+          retarget: rand(1, 4)
+        });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------- background
+
+  function drawSky(t) {
+    const sky = ctx.createLinearGradient(0, 0, 0, horizon + 40);
+    sky.addColorStop(0, '#8fc7e8');
+    sky.addColorStop(0.55, '#bfe0ee');
+    sky.addColorStop(1, '#eaf3e2');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, horizon + 42);
+
+    // Sun with a soft halo.
+    const sx = W * 0.78, sy = horizon * 0.3, sr = 34 * U;
+    const halo = ctx.createRadialGradient(sx, sy, sr * 0.4, sx, sy, sr * 6);
+    halo.addColorStop(0, 'rgba(255, 246, 206, 0.55)');
+    halo.addColorStop(0.4, 'rgba(255, 244, 200, 0.16)');
+    halo.addColorStop(1, 'rgba(255, 244, 200, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath(); ctx.arc(sx, sy, sr * 6, 0, TAU); ctx.fill();
+
+    const pulse = 1 + Math.sin(t * 0.6) * 0.012;
+    ctx.fillStyle = 'rgba(255, 250, 224, 0.95)';
+    ctx.beginPath(); ctx.arc(sx, sy, sr * pulse, 0, TAU); ctx.fill();
+  }
+
+  function drawClouds(dt) {
+    for (const c of clouds) {
+      c.x += c.speed * dt;
+      if (c.x - 220 * c.s > W) c.x = -220 * c.s;
+
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.scale(c.s, c.s);
+      ctx.fillStyle = `rgba(255, 255, 255, ${c.alpha})`;
+      for (const p of c.puffs) {
+        ctx.beginPath(); ctx.arc(p.dx, p.dy, p.r, 0, TAU); ctx.fill();
+      }
+      // A flatter base makes the puffs read as one cloud.
+      ctx.beginPath();
+      ctx.ellipse(0, 12, 78, 18, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Rolling hills built from a couple of stacked sine waves.
+  function drawHills() {
+    const layers = [
+      { off: 34 * U, amp: 22 * U, freq: 0.0042, phase: 0.0, col: '#a9cf98' },
+      { off: 20 * U, amp: 17 * U, freq: 0.0061, phase: 2.1, col: '#93c286' },
+      { off: 6 * U,  amp: 13 * U, freq: 0.0088, phase: 4.3, col: '#82b675' }
+    ];
+    for (const L of layers) {
+      ctx.fillStyle = L.col;
+      ctx.beginPath();
+      ctx.moveTo(-10, horizon + 60);
+      for (let x = -10; x <= W + 10; x += 8) {
+        const y = horizon - L.off
+          + Math.sin(x * L.freq + L.phase) * L.amp
+          + Math.sin(x * L.freq * 2.3 + L.phase * 1.7) * L.amp * 0.35;
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(W + 10, horizon + 60);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawTrees() {
+    for (const tr of trees) {
+      ctx.save();
+      ctx.translate(tr.x, tr.y);
+      ctx.scale(tr.s, tr.s);
+      ctx.fillStyle = '#7a6a52';
+      ctx.fillRect(-1.6, -6, 3.2, 8);
+      ctx.fillStyle = `hsl(108, 26%, ${tr.tone}%)`;
+      ctx.beginPath(); ctx.arc(0, -13, 9, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.arc(-6, -9, 6.5, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.arc(6, -9, 6, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawGround() {
+    const g = ctx.createLinearGradient(0, horizon - 10, 0, H);
+    g.addColorStop(0, '#8dbd76');
+    g.addColorStop(0.35, '#79ac62');
+    g.addColorStop(1, '#5c9550');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, horizon - 12, W, H - horizon + 12);
+
+    if (groundTex) ctx.drawImage(groundTex, 0, horizon - 12);
+  }
+
+  // --------------------------------------------------------- field dressing
+
+  function drawProp(p, t) {
+    const s = scaleAt(p.py);
+    if (p.type === 'blade') {
+      const sway = Math.sin(t * 1.25 + p.phase) * 0.2 + Math.sin(t * 0.4 + p.x * 0.007) * 0.13;
+      const bend = p.lean + sway * p.flex;
+      const L = p.len * s;
+      ctx.strokeStyle = p.col;
+      ctx.lineWidth = Math.max(0.85, p.w * s);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.py);
+      ctx.quadraticCurveTo(p.x + bend * L * 0.4, p.py - L * 0.62, p.x + bend * L * 1.05, p.py - L);
+      ctx.stroke();
+    } else {
+      const sway = Math.sin(t * 1.05 + p.phase) * 0.18;
+      const L = p.len * s;
+      const hx = p.x + sway * L * 0.9, hy = p.py - L;
+      ctx.strokeStyle = p.stem;
+      ctx.lineWidth = Math.max(0.85, 1.5 * s);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.py);
+      ctx.quadraticCurveTo(p.x + sway * L * 0.35, p.py - L * 0.6, hx, hy);
+      ctx.stroke();
+
+      const r = p.r * s;
+      ctx.fillStyle = p.col;
+      for (let i = 0; i < 5; i++) {
+        const a = p.rot + (i * TAU) / 5;
+        ctx.beginPath();
+        ctx.ellipse(hx + Math.cos(a) * r * 0.85, hy + Math.sin(a) * r * 0.85, r * 0.7, r * 0.58, a, 0, TAU);
+        ctx.fill();
+      }
+      ctx.fillStyle = p.center;
+      ctx.beginPath(); ctx.arc(hx, hy, r * 0.5, 0, TAU); ctx.fill();
+    }
+  }
+
+  function drawShadow(x, y, rx, ry, alpha) {
+    if (rx <= 0.2 || alpha <= 0.01) return;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, Math.max(0.05, ry / rx));
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    g.addColorStop(0, `rgba(46, 76, 40, ${alpha})`);
+    g.addColorStop(0.65, `rgba(46, 76, 40, ${alpha * 0.5})`);
+    g.addColorStop(1, 'rgba(46, 76, 40, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, rx, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ carrot
+
+  function dropCarrot(x, y) {
+    const py = clamp(y, fieldTop(), fieldBottom());
+    const c = {
+      x: clamp(x, 22, W - 22),
+      py,
+      z: Math.max(160 * U, py - y + 160 * U),
+      vz: 0,
+      tilt: rand(-0.3, 0.3),
+      phase: rand(0, TAU),
+      eaten: 0,
+      pop: 0,
+      landed: false
+    };
+    carrots.push(c);
+    if (carrots.length > 8) carrots.shift();
+
+    rabbit.earTwitch = 0.5;   // ears perk up at the sound of dinner
+    if (!hintFaded) {
+      hintFaded = true;
+      hintEl.classList.add('faded');
+    }
+  }
+
+  function updateCarrots(dt) {
+    for (const c of carrots) {
+      if (!c.landed) {
+        c.vz -= GRAVITY * U * dt;
+        c.z += c.vz * dt;
+        if (c.z <= 0) {
+          c.z = 0; c.vz = 0; c.landed = true; c.pop = 1;
+          spawnDust(c.x, c.py, scaleAt(c.py) * 0.8);
+          thud();
+        }
+      }
+      if (c.pop > 0) c.pop = Math.max(0, c.pop - dt * 4.5);
+    }
+  }
+
+  function drawCarrot(c, t) {
+    const grow = 1 - c.eaten;
+    if (grow <= 0.03) return;
+    const s = scaleAt(c.py) * grow;
+
+    const airFade = clamp(1 - c.z / (200 * U), 0.15, 1);
+    drawShadow(c.x, c.py, 15 * s * airFade, 5.5 * s * airFade, 0.2 * airFade);
+
+    const wob = c.landed ? Math.sin(t * 2.4 + c.phase) * 0.035 : c.z * 0.004;
+
+    ctx.save();
+    ctx.translate(c.x, c.py - c.z);
+    ctx.scale(s * (1 + c.pop * 0.28), s * (1 - c.pop * 0.22));
+    ctx.rotate(c.tilt + wob);
+
+    // Leafy top: three little sprigs.
+    ctx.strokeStyle = '#4e9a45';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(0, -30);
+      ctx.quadraticCurveTo(i * 6, -40, i * 11, -50 + Math.abs(i) * 6);
+      ctx.stroke();
+      ctx.fillStyle = i === 0 ? '#69b455' : '#589f4a';
+      ctx.save();
+      ctx.translate(i * 11, -50 + Math.abs(i) * 6);
+      ctx.rotate(i * 0.5);
+      ctx.beginPath(); ctx.ellipse(0, 0, 3.6, 7, 0, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+
+    // Body, tapering to a point at the ground.
+    ctx.fillStyle = '#ef8b32';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(-6, -14, -8.5, -25);
+    ctx.quadraticCurveTo(-9, -32.5, 0, -32.5);
+    ctx.quadraticCurveTo(9, -32.5, 8.5, -25);
+    ctx.quadraticCurveTo(6, -14, 0, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Highlight down one side plus the little ridges.
+    ctx.fillStyle = 'rgba(255, 208, 140, 0.5)';
+    ctx.beginPath();
+    ctx.moveTo(-1, -3);
+    ctx.quadraticCurveTo(-5.5, -16, -6, -27);
+    ctx.quadraticCurveTo(-3, -29.5, -2, -27);
+    ctx.quadraticCurveTo(-2.5, -16, -1, -3);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(196, 96, 24, 0.5)';
+    ctx.lineWidth = 1.3;
+    for (let i = 0; i < 3; i++) {
+      const yy = -8 - i * 7;
+      const half = 3 + i * 1.8;
+      ctx.beginPath();
+      ctx.moveTo(-half, yy);
+      ctx.lineTo(half, yy - 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------- rabbit
+
+  const COL = {
+    fur: '#ece0cd',
+    furDark: '#d2bfa3',
+    rim: '#b3a086'
+  };
+
+  function rabbitPose(t) {
+    const r = rabbit;
+    const p = {
+      lean: 0,
+      sx: 1 - r.squash * 0.13,
+      sy: 1 + r.squash * 0.16,
+      earFar: -0.34,
+      earNear: -0.12,
+      headX: 0,
+      headY: 0,
+      breathe: Math.sin(t * 2.1) * 0.8,
+      tuck: 0,
+      chew: 0,
+      blink: r.blink > 0
+    };
+
+    if (r.airborne) {
+      // Nose follows the arc: up on the way out, down on the way in.
+      p.lean = -clamp(r.vz / (1700 * U), -0.3, 0.3);
+      p.tuck = 1;
+      p.earFar -= 0.55;
+      p.earNear -= 0.48;
+      p.headY -= 1.5;
+    }
+
+    if (r.earTwitch > 0) {
+      const k = Math.sin(r.earTwitch * 38) * r.earTwitch * 0.8;
+      p.earNear += k;
+      p.earFar += k * 0.45;
+    }
+
+    if (r.state === 'eat' || r.state === 'nibble') {
+      p.headX = 3;
+      p.headY = 7 + Math.abs(Math.sin(t * 10)) * 1.6;
+      p.chew = Math.sin(t * 21) * 1.5;
+      p.earFar -= 0.18;
+      p.earNear -= 0.1;
+    }
+
+    if (r.state === 'alert') {
+      p.earFar = -0.09;
+      p.earNear = 0.03;
+      p.headY = -3;
+    }
+
+    if (r.state === 'happy') {
+      p.earFar += Math.sin(t * 9) * 0.12;
+      p.earNear += Math.sin(t * 9 + 0.6) * 0.14;
+    }
+
+    return p;
+  }
+
+  // Add one ellipse as its own subpath (moveTo first so no connecting line).
+  function addEllipse(cx, cy, rx, ry, rot, pad) {
+    const RX = Math.max(0.2, rx + pad);
+    const RY = Math.max(0.2, ry + pad);
+    ctx.moveTo(cx + Math.cos(rot) * RX, cy + Math.sin(rot) * RX);
+    ctx.ellipse(cx, cy, RX, RY, rot, 0, TAU);
+  }
+
+  // An ear grows out of `base` in the direction given by `angle` (0 = straight up).
+  function addEar(bx, by, angle, len, wid, pad) {
+    const dx = Math.sin(angle), dy = -Math.cos(angle);
+    addEllipse(bx + dx * len * 0.5, by + dy * len * 0.5, wid * 0.5, len * 0.5, angle, pad);
+  }
+
+  // mode: 'all' | 'main' | 'far'  — the far-side limbs get a darker fill.
+  function rabbitPath(pad, p, mode) {
+    const hx = 26 + p.headX;
+    const hy = -44 + p.headY;
+    ctx.beginPath();
+
+    if (mode === 'all' || mode === 'far') {
+      addEar(hx - 6, hy - 9, p.earFar, 32, 11, pad);
+      addEllipse(-17 + p.tuck * 5, -6 + p.tuck * 5, 16, 7, 0.1, pad);        // far hind foot
+      addEllipse(14 - p.tuck * 4, -7 + p.tuck * 7, 7.5, 6.5, p.tuck * 0.5, pad); // far front paw
+    }
+
+    if (mode === 'all' || mode === 'main') {
+      addEllipse(-33, -31, 11.5, 11, 0, pad);                                 // tail
+      addEllipse(-13 + p.tuck * 6, -6.5 + p.tuck * 4, 18, 7.5, -0.05 - p.tuck * 0.35, pad); // hind foot
+      addEllipse(20 - p.tuck * 5, -7 + p.tuck * 8, 8, 7, p.tuck * 0.55, pad); // front paw
+      addEllipse(-14, -27, 23, 22 + p.breathe * 0.2, -0.05, pad);             // haunch
+      addEllipse(4, -32, 25, 19 + p.breathe * 0.3, -0.14, pad);               // body
+      addEllipse(hx, hy, 16, 14.5, -0.08, pad);                               // head
+      addEllipse(hx + 11, hy + 5 + p.chew * 0.4, 10, 8.5 + p.chew * 0.25, 0.12, pad); // muzzle
+      addEar(hx + 4, hy - 11, p.earNear, 34, 12, pad);                        // near ear
+    }
+  }
+
+  function drawRabbit(t) {
+    const r = rabbit;
+    const s = scaleAt(r.py);
+    const p = rabbitPose(t);
+
+    // Shadow shrinks and fades as the rabbit gets air.
+    const lift = clamp(r.z / (150 * U), 0, 1);
+    drawShadow(r.x, r.py, (32 - lift * 10) * s, (10 - lift * 3) * s, 0.24 - lift * 0.14);
+
+    ctx.save();
+    ctx.translate(r.x, r.py - r.z);
+    ctx.scale(r.face * s, s);
+    ctx.rotate(p.lean);
+    ctx.scale(p.sx, p.sy);
+
+    // A slightly larger silhouette underneath gives a clean, unified outline.
+    ctx.fillStyle = COL.rim;
+    rabbitPath(2.3, p, 'all'); ctx.fill();
+
+    ctx.fillStyle = COL.furDark;
+    rabbitPath(0, p, 'far'); ctx.fill();
+
+    ctx.fillStyle = COL.fur;
+    rabbitPath(0, p, 'main'); ctx.fill();
+
+    // Soft light and shade, clipped to the silhouette so nothing seams.
+    ctx.save();
+    rabbitPath(0, p, 'all'); ctx.clip();
+
+    const hi = ctx.createRadialGradient(2, -50, 3, 2, -32, 52);
+    hi.addColorStop(0, 'rgba(255, 255, 255, 0.5)');
+    hi.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = hi;
+    ctx.fillRect(-60, -110, 130, 120);
+
+    const lo = ctx.createLinearGradient(0, -22, 0, 2);
+    lo.addColorStop(0, 'rgba(150, 124, 92, 0)');
+    lo.addColorStop(1, 'rgba(150, 124, 92, 0.35)');
+    ctx.fillStyle = lo;
+    ctx.fillRect(-60, -110, 130, 120);
+
+    // Pale belly and chest.
+    ctx.fillStyle = 'rgba(255, 252, 244, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(14, -20, 18, 11, -0.1, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    // Fluffy tail highlight.
+    ctx.fillStyle = 'rgba(255, 253, 247, 0.85)';
+    ctx.beginPath(); ctx.arc(-34, -33, 7.5, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(-38, -27, 5, 0, TAU); ctx.fill();
+
+    drawFace(p);
+    ctx.restore();
+  }
+
+  function drawFace(p) {
+    const hx = 26 + p.headX;
+    const hy = -44 + p.headY;
+
+    // Inner ear (near side only).
+    ctx.save();
+    ctx.translate(hx + 4, hy - 11);
+    ctx.rotate(p.earNear);
+    ctx.fillStyle = '#f0b6ae';
+    ctx.beginPath();
+    ctx.ellipse(0.5, -17, 4.2, 12, 0, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    // Cheek blush.
+    ctx.fillStyle = 'rgba(240, 168, 160, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(hx + 6, hy + 6, 5.5, 3.6, 0, 0, TAU);
+    ctx.fill();
+
+    // Eye (a closed eye becomes a happy little arc).
+    const ex = hx + 6.5, ey = hy - 1.5;
+    if (p.blink) {
+      ctx.strokeStyle = '#3d322b';
+      ctx.lineWidth = 1.7;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(ex, ey + 1.5, 3.4, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#3d322b';
+      ctx.beginPath(); ctx.ellipse(ex, ey, 3.1, 3.4, 0, 0, TAU); ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.beginPath(); ctx.arc(ex + 1.1, ey - 1.2, 1.05, 0, TAU); ctx.fill();
+    }
+
+    // Nose and mouth.
+    const nx = hx + 19.5, ny = hy + 3 + p.chew * 0.5;
+    ctx.fillStyle = '#e0928d';
+    ctx.beginPath();
+    ctx.moveTo(nx - 2.4, ny - 1.4);
+    ctx.lineTo(nx + 2.4, ny - 1.4);
+    ctx.lineTo(nx, ny + 1.8);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(120, 95, 78, 0.65)';
+    ctx.lineWidth = 1;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(nx, ny + 1.8);
+    ctx.lineTo(nx, ny + 3.4);
+    ctx.moveTo(nx, ny + 3.4);
+    ctx.quadraticCurveTo(nx - 2.4, ny + 4.8, nx - 4, ny + 3);
+    ctx.moveTo(nx, ny + 3.4);
+    ctx.quadraticCurveTo(nx + 2.2, ny + 4.8 + p.chew * 0.4, nx + 3.6, ny + 3);
+    ctx.stroke();
+
+    // Whiskers.
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+    ctx.lineWidth = 0.85;
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(nx - 1, ny + 1.5);
+      ctx.quadraticCurveTo(nx + 9, ny + 2 + i * 3.5, nx + 17, ny + i * 7 - 1);
+      ctx.stroke();
+    }
+  }
+
+  // ------------------------------------------------------------ rabbit brain
+
+  function startHop(tx, tpy, power) {
+    const r = rabbit;
+    const dx = tx - r.x, dy = tpy - r.py;
+    const dist = Math.hypot(dx, dy) || 1;
+
+    const vz0 = (560 + 120 * power) * U;
+    const airtime = (2 * vz0) / (GRAVITY * U);
+    const step = Math.min(dist, rand(100, 150) * U * power);
+
+    r.vx = (dx / dist) * step / airtime;
+    r.vpy = (dy / dist) * step / airtime;
+    r.vz = vz0;
+    r.airborne = true;
+    r.squash = 1;
+    if (Math.abs(dx) > 3) r.face = dx > 0 ? 1 : -1;
+  }
+
+  function integrate(dt) {
+    const r = rabbit;
+    if (r.airborne) {
+      r.vz -= GRAVITY * U * dt;
+      r.z += r.vz * dt;
+      r.x += r.vx * dt;
+      r.py += r.vpy * dt;
+
+      if (r.z <= 0) {
+        r.z = 0; r.vz = 0; r.vx = 0; r.vpy = 0;
+        r.airborne = false;
+        r.squash = -1;
+        r.landPause = rand(0.08, 0.22);
+        spawnDust(r.x, r.py, scaleAt(r.py));
+        thud();
+      }
+    } else if (r.landPause > 0) {
+      r.landPause -= dt;
+    }
+
+    r.squash += (0 - r.squash) * Math.min(1, dt * 11);
+    r.x = clamp(r.x, 26, W - 26);
+    r.py = clamp(r.py, fieldTop(), fieldBottom());
+  }
+
+  function nearestCarrot() {
+    let best = null, bestD = Infinity;
+    for (const c of carrots) {
+      if (c.eaten >= 1) continue;
+      const d = Math.hypot(c.x - rabbit.x, (c.py - rabbit.py) * 1.6);
+      if (d < bestD) { bestD = d; best = c; }
+    }
+    return best;
+  }
+
+  function updateRabbit(dt, t) {
+    const r = rabbit;
+    r.stateT += dt;
+
+    // Idle tics: blinking and the occasional ear twitch.
+    r.blinkT -= dt;
+    if (r.blinkT <= 0) { r.blink = 0.13; r.blinkT = rand(2.2, 6); }
+    if (r.blink > 0) r.blink -= dt;
+
+    r.earTwitchT -= dt;
+    if (r.earTwitchT <= 0) { r.earTwitch = 0.35; r.earTwitchT = rand(2.5, 7); }
+    if (r.earTwitch > 0) r.earTwitch = Math.max(0, r.earTwitch - dt);
+
+    integrate(dt);
+
+    const grounded = !r.airborne && r.landPause <= 0;
+
+    // A fresh carrot always wins over whatever the rabbit was doing.
+    if (r.state !== 'eat' && grounded) {
+      const c = nearestCarrot();
+      if (c && c.landed && r.carrot !== c) {
+        r.carrot = c;
+        r.state = 'travel';
+        r.stateT = 0;
+      }
+    }
+
+    switch (r.state) {
+      case 'idle':
+      case 'alert':
+      case 'nibble': {
+        if (r.stateT >= r.wait && grounded) chooseIdleAction();
+        break;
+      }
+
+      case 'travel': {
+        const c = r.carrot;
+        const tx = c ? c.x : (r.target ? r.target.x : r.x);
+        const tpy = c ? c.py : (r.target ? r.target.py : r.py);
+
+        if (c && c.eaten >= 1) { r.carrot = null; goIdle(0.3); break; }
+
+        const s = scaleAt(r.py);
+        const dist = Math.hypot(tx - r.x, tpy - r.py);
+        const reach = c ? 34 * s : 26 * s;
+
+        if (dist <= reach) {
+          if (Math.abs(tx - r.x) > 2) r.face = tx > r.x ? 1 : -1;
+          if (c) {
+            r.state = 'eat'; r.stateT = 0; r.biteT = 0.35; r.bites = 0;
+          } else {
+            r.target = null;
+            goIdle(rand(1.2, 3.2));
+          }
+        } else if (grounded) {
+          startHop(tx, tpy, c ? 1.05 : 0.8);
+        }
+        break;
+      }
+
+      case 'eat': {
+        const c = r.carrot;
+        if (!c || c.eaten >= 1) { r.carrot = null; celebrate(); break; }
+
+        r.biteT -= dt;
+        if (r.biteT <= 0) {
+          r.biteT = 0.42;
+          r.bites++;
+          c.eaten = Math.min(1, r.bites / 4);
+          spawnCrumbs(c.x, c.py, scaleAt(c.py));
+          munch();
+          if (c.eaten >= 1) {
+            const i = carrots.indexOf(c);
+            if (i >= 0) carrots.splice(i, 1);
+            r.carrot = null;
+            fed++;
+            updateCounter();
+            spawnHearts(r.x + r.face * 14 * scaleAt(r.py), r.py, scaleAt(r.py));
+            chime();
+            celebrate();
+          }
+        }
+        break;
+      }
+
+      case 'happy': {
+        // A "binky": a couple of joyful little hops on the spot.
+        if (grounded) {
+          if (r.binkies > 0) {
+            r.binkies--;
+            startHop(r.x + rand(-40, 40) * U, r.py + rand(-14, 14) * U, 0.85);
+          } else if (r.stateT > 0.4) {
+            goIdle(rand(0.8, 2));
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  function goIdle(wait) {
+    rabbit.state = 'idle';
+    rabbit.stateT = 0;
+    rabbit.wait = wait;
+  }
+
+  function celebrate() {
+    rabbit.state = 'happy';
+    rabbit.stateT = 0;
+    rabbit.binkies = 1 + (chance(0.4) ? 1 : 0);
+    rabbit.earTwitch = 0.5;
+  }
+
+  function chooseIdleAction() {
+    const r = rabbit;
+    const roll = Math.random();
+    if (roll < 0.5) {
+      // Wander somewhere nearby.
+      r.target = {
+        x: clamp(r.x + rand(-260, 260) * U, 40, W - 40),
+        py: clamp(r.py + rand(-90, 90) * U, fieldTop(), fieldBottom())
+      };
+      r.carrot = null;
+      r.state = 'travel';
+      r.stateT = 0;
+    } else if (roll < 0.82) {
+      r.state = 'nibble';
+      r.stateT = 0;
+      r.wait = rand(1.4, 3);
+      spawnCrumbs(r.x + r.face * 22 * scaleAt(r.py), r.py, scaleAt(r.py) * 0.6, '#7ab35f');
+    } else {
+      r.state = 'alert';
+      r.stateT = 0;
+      r.wait = rand(1, 2.4);
+      r.earTwitch = 0.4;
+      if (chance(0.5)) r.face *= -1;
+    }
+  }
+
+  function updateCounter() {
+    const mood = fed === 0 ? 'curious'
+      : fed < 3 ? 'pleased'
+      : fed < 6 ? 'content'
+      : fed < 10 ? 'very happy'
+      : 'blissfully full';
+    fedEl.innerHTML = `Carrots fed: ${fed} <span class="mood">&middot; ${mood}</span>`;
+  }
+
+  // -------------------------------------------------------------- particles
+
+  function spawnDust(x, py, s) {
+    for (let i = 0; i < 5; i++) {
+      particles.push({
+        type: 'dust', x: x + rand(-8, 8) * s, py, z: rand(0, 4) * s,
+        vx: rand(-40, 40) * s, vpy: rand(-6, 6) * s, vz: rand(10, 45) * s,
+        r: rand(3, 7) * s, life: 0, max: rand(0.4, 0.7), grav: 60
+      });
+    }
+  }
+
+  function spawnCrumbs(x, py, s, col) {
+    for (let i = 0; i < 6; i++) {
+      particles.push({
+        type: 'crumb', x, py, z: rand(14, 26) * s,
+        vx: rand(-90, 90) * s, vpy: rand(-20, 20) * s, vz: rand(60, 180) * s,
+        r: rand(1.4, 2.8) * s, life: 0, max: rand(0.5, 0.9),
+        grav: 700, col: col || (chance(0.7) ? '#ef8b32' : '#f5a95a'),
+        rot: rand(0, TAU), vrot: rand(-8, 8)
+      });
+    }
+  }
+
+  function spawnHearts(x, py, s) {
+    for (let i = 0; i < 4; i++) {
+      particles.push({
+        type: 'heart', x: x + rand(-12, 12) * s, py, z: rand(30, 50) * s,
+        vx: rand(-14, 14) * s, vpy: 0, vz: rand(45, 75) * s,
+        r: rand(5, 8) * s, life: 0, max: rand(1.1, 1.7), grav: -10,
+        phase: rand(0, TAU)
+      });
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.life >= p.max) { particles.splice(i, 1); continue; }
+      p.vz -= p.grav * dt;
+      p.x += p.vx * dt;
+      p.py += p.vpy * dt;
+      p.z += p.vz * dt;
+      if (p.type === 'crumb' && p.z < 0) { p.z = 0; p.vz *= -0.3; p.vx *= 0.6; }
+      if (p.rot !== undefined) p.rot += p.vrot * dt;
+    }
+  }
+
+  function drawParticle(p) {
+    const k = 1 - p.life / p.max;
+    const x = p.x, y = p.py - p.z;
+
+    if (p.type === 'dust') {
+      ctx.fillStyle = `rgba(226, 234, 212, ${0.4 * k})`;
+      ctx.beginPath();
+      ctx.arc(x, y, p.r * (1 + (1 - k) * 1.6), 0, TAU);
+      ctx.fill();
+    } else if (p.type === 'crumb') {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(p.rot);
+      ctx.globalAlpha = Math.min(1, k * 1.6);
+      ctx.fillStyle = p.col;
+      ctx.fillRect(-p.r, -p.r * 0.7, p.r * 2, p.r * 1.4);
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.save();
+      ctx.translate(x + Math.sin(p.life * 3 + p.phase) * 6, y);
+      ctx.globalAlpha = Math.min(1, k * 1.4);
+      ctx.fillStyle = '#f191ab';
+      const s = p.r * (0.7 + (1 - k) * 0.5);
+      ctx.beginPath();
+      ctx.moveTo(0, s * 0.42);
+      ctx.bezierCurveTo(-s * 1.15, -s * 0.35, -s * 0.5, -s * 1.15, 0, -s * 0.5);
+      ctx.bezierCurveTo(s * 0.5, -s * 1.15, s * 1.15, -s * 0.35, 0, s * 0.42);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // ------------------------------------------------------------ butterflies
+
+  function updateButterflies(dt) {
+    for (const b of butterflies) {
+      b.retarget -= dt;
+      if (b.retarget <= 0) {
+        b.retarget = rand(2, 5);
+        b.tx = clamp(b.x + rand(-260, 260) * U, 40, W - 40);
+        b.tpy = clamp(b.py + rand(-70, 70) * U, fieldTop(), fieldBottom());
+        b.tz = rand(30, 150) * U;
+      }
+      const ease = Math.min(1, dt * 0.9);
+      const nx = b.x + (b.tx - b.x) * ease;
+      if (Math.abs(nx - b.x) > 0.4) b.face = nx > b.x ? 1 : -1;
+      b.x = nx;
+      b.py += (b.tpy - b.py) * ease;
+      b.z += (b.tz - b.z) * ease;
+      b.phase += dt * 13;
+    }
+  }
+
+  function drawButterfly(b) {
+    const s = scaleAt(b.py) * 0.7;
+    const flap = Math.abs(Math.sin(b.phase));
+    const y = b.py - b.z + Math.sin(b.phase * 0.22) * 4;
+
+    ctx.save();
+    ctx.translate(b.x, y);
+    ctx.scale(b.face * s, s);
+    ctx.fillStyle = b.col;
+    ctx.globalAlpha = 0.92;
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.scale(1, 1);
+      ctx.beginPath();
+      ctx.ellipse(side * 5 * (0.35 + flap * 0.65), -2, 5.5 * (0.3 + flap * 0.7), 6.5, side * 0.3, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#5c4a3a';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 1.3, 4.5, 0, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ----------------------------------------------------------------- pollen
+
+  function drawPollen(t) {
+    for (const p of pollen) {
+      p.x += Math.sin(t * 0.3 + p.phase) * p.drift * 0.016;
+      p.y -= p.rise * 0.016;
+      if (p.y < -10) { p.y = H + 10; p.x = Math.random() * W; }
+      ctx.fillStyle = `rgba(255, 250, 224, ${p.alpha})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, TAU);
+      ctx.fill();
+    }
+  }
+
+  function drawAtmosphere() {
+    // Warm light spilling from the sun, then a gentle vignette.
+    const warm = ctx.createRadialGradient(W * 0.78, horizon * 0.3, 0, W * 0.78, horizon * 0.3, Math.max(W, H) * 0.9);
+    warm.addColorStop(0, 'rgba(255, 236, 176, 0.2)');
+    warm.addColorStop(1, 'rgba(255, 236, 176, 0)');
+    ctx.fillStyle = warm;
+    ctx.fillRect(0, 0, W, H);
+
+    const vig = ctx.createRadialGradient(W * 0.5, H * 0.5, Math.min(W, H) * 0.35, W * 0.5, H * 0.5, Math.max(W, H) * 0.78);
+    vig.addColorStop(0, 'rgba(30, 50, 30, 0)');
+    vig.addColorStop(1, 'rgba(30, 50, 30, 0.2)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // ------------------------------------------------------------------ audio
+
+  let audioCtx = null, windGain = null, soundOn = false;
+
+  function initAudio() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = new AC();
+
+    // Looping filtered noise makes a passable soft breeze.
+    const len = audioCtx.sampleRate * 3;
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const data = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const white = Math.random() * 2 - 1;
+      last = (last + 0.02 * white) / 1.02;
+      data[i] = last * 3.2;
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+
+    const lp = audioCtx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 430;
+
+    windGain = audioCtx.createGain();
+    windGain.gain.value = 0;
+
+    src.connect(lp).connect(windGain).connect(audioCtx.destination);
+    src.start();
+  }
+
+  function noiseBurst(freq, dur, gain, type) {
+    if (!soundOn || !audioCtx) return;
+    const len = Math.ceil(audioCtx.sampleRate * dur);
+    const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const f = audioCtx.createBiquadFilter();
+    f.type = type || 'bandpass';
+    f.frequency.value = freq;
+    f.Q.value = 1.1;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(gain, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+    src.connect(f).connect(g).connect(audioCtx.destination);
+    src.start();
+  }
+
+  const munch = () => noiseBurst(rand(680, 940), 0.13, 0.09);
+  const thud = () => noiseBurst(rand(120, 190), 0.09, 0.05, 'lowpass');
+
+  function chime() {
+    if (!soundOn || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    [784, 1176].forEach((f, i) => {
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = 'sine';
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0, now + i * 0.09);
+      g.gain.linearRampToValueAtTime(0.07 / (i + 1), now + i * 0.09 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.09 + 0.7);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(now + i * 0.09);
+      o.stop(now + i * 0.09 + 0.75);
+    });
+  }
+
+  soundBtn.addEventListener('click', () => {
+    if (!audioCtx) initAudio();
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    soundOn = !soundOn;
+    soundBtn.textContent = soundOn ? 'Sound on' : 'Sound off';
+    soundBtn.setAttribute('aria-pressed', String(soundOn));
+  });
+
+  // ------------------------------------------------------------------ input
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    dropCarrot(e.clientX, e.clientY);
+  });
+
+  window.addEventListener('resize', resize);
+  if (window.ResizeObserver) new ResizeObserver(resize).observe(canvas);
+
+  // ------------------------------------------------------------- main loop
+
+  function drawFieldLayer(t) {
+    // Everything standing in the field is drawn back-to-front so the grass
+    // in front of the rabbit really does sit in front of it.
+    const ents = [];
+    for (const c of carrots) ents.push({ py: c.py, draw: () => drawCarrot(c, t) });
+    for (const p of particles) ents.push({ py: p.py, draw: () => drawParticle(p) });
+    for (const b of butterflies) ents.push({ py: b.py, draw: () => drawButterfly(b) });
+    ents.push({ py: rabbit.py, draw: () => drawRabbit(t) });
+    ents.sort((a, b) => a.py - b.py);
+
+    let i = 0;
+    for (const pr of props) {
+      while (i < ents.length && ents[i].py <= pr.py) ents[i++].draw();
+      drawProp(pr, t);
+    }
+    while (i < ents.length) ents[i++].draw();
+  }
+
+  let last = performance.now();
+  let time = 0;
+
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    time += dt;
+
+    if (soundOn && windGain) {
+      // Gentle gusts.
+      windGain.gain.value = 0.05 + Math.sin(time * 0.21) * 0.02 + Math.sin(time * 0.07) * 0.015;
+    } else if (windGain) {
+      windGain.gain.value = 0;
+    }
+
+    updateCarrots(dt);
+    updateRabbit(dt, time);
+    updateParticles(dt);
+    updateButterflies(dt);
+
+    drawSky(time);
+    drawClouds(dt);
+    drawHills();
+    drawTrees();
+    drawGround();
+    drawFieldLayer(time);
+    drawPollen(time);
+    drawAtmosphere();
+
+    requestAnimationFrame(frame);
+  }
+
+  resize();
+  rabbit.x = W * 0.5;
+  rabbit.py = fieldBottom() - (fieldBottom() - fieldTop()) * 0.35;
+  updateCounter();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
